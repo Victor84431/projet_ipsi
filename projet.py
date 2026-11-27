@@ -475,7 +475,7 @@ if __name__ == "__main__":
     z_plane = -2.0  # Plan de projection
     w, h = 1920, 1080  # Résolution
 
-    facteur_precision_vitesse = 1/20
+    facteur_precision_vitesse = 0.20
 
     w = int(w * facteur_precision_vitesse)
     h = int(h * facteur_precision_vitesse)
@@ -501,8 +501,8 @@ if __name__ == "__main__":
     projector_grid = True  # Active le mode projecteur
     
     # Dimensions de la salle
-    longueur = 3.78  # fenetre
-    largeur = 2.66   # tableau
+    longueur = 1.46#3.78  # tableau
+    largeur = 1.32#2.66   # fenetre
     hauteur = 2.7    # hauteur du miroir
 
     data = create_grid_and_mask(C, R, O, z_plane,
@@ -654,7 +654,16 @@ if __name__ == "__main__":
         print(f"Warning: coverage diagnostic failed: {e}")
 
     # Pour mapper une image source vers l'image donut :
-    source_image = np.array(Image.open(r".\mire.png"))  # attendue 1920x1080x3
+    img_src = Image.open(r"mire.png")
+    if img_src is None:
+        print("Error: failed to load source image 'mire.png'. Please ensure the file exists and is a valid image.")
+        
+    if img_src.size != (1920, 1080):
+        print(f"Warning: expected source image of size 1920x1080, but got {img_src.size}. Resizing to fit.")
+        img_src = img_src.resize((1920, 1080), resample=Image.BILINEAR)
+    
+    source_image = np.array(img_src)  # attendue 1920x1080x3
+
     src_h, src_w = source_image.shape[0], source_image.shape[1]
 
     # Bilinear sampling utilitaire (retourne pixel RGB)
