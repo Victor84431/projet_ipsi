@@ -1,0 +1,16 @@
+# Environnements virtuels
+.venv/
+venv/
+env/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
