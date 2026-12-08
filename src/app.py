@@ -8,12 +8,16 @@ import pygame
 
 from src import config
 from src.geometry import (
-    ShapeDict,
-    create_default_shapes,
-    find_point_hit,
-    merge_curve_at_manual_vertex,
-    move_shape_point,
-    split_curve_at_control,
+    GridDict,
+    PointRef,
+    create_default_grid,
+    find_grid_point_hit,
+    get_grid_point,
+    insert_horizontal_line,
+    insert_vertical_line,
+    move_grid_point,
+    remove_horizontal_line,
+    remove_vertical_line,
 )
 from src.media_manager import MediaManager, select_folder_dialog
 from src.renderer import DonutRenderer
@@ -22,7 +26,7 @@ from src.ui import UILayout, draw_calibration_overlay, draw_media_panel, draw_to
 
 
 class ProjectionApp:
-    """Orchestre la calibration interactive et la projection déformée temps réel."""
+    """Orchestre la calibration interactive (grille H/V) et la projection temps réel."""
 
     def __init__(
         self,
@@ -48,7 +52,7 @@ class ProjectionApp:
         self.layout = UILayout.from_screen_size(width, height)
         self.renderer = DonutRenderer(width, height)
 
-        self.shapes: dict[str, ShapeDict] = self._init_shapes(width, height)
+        self.grid: GridDict = self._init_grid(width, height)
         self.media_manager = MediaManager(sources_dir)
         self.media_manager.load_initial_media(
             preferred_path=initial_media,
@@ -59,8 +63,8 @@ class ProjectionApp:
         self.media_menu_open: bool = False
         self.media_scroll: int = 0
 
-        self.selected_point: tuple[str, str, int] | None = None
-        self.last_touched: tuple[str, str, int] | None = None
+        self.selected_point: PointRef | None = None
+        self.last_touched: PointRef | None = None
         self.dragging: bool = False
         self.running: bool = True
 
@@ -76,16 +80,50 @@ class ProjectionApp:
         flags = 0 if self.windowed else pygame.FULLSCREEN
         return pygame.display.set_mode(size, flags)
 
-    def _init_shapes(self, width: int, height: int) -> dict[str, ShapeDict]:
+    def _init_grid(self, width: int, height: int) -> GridDict:
         loaded = load_calibration(self.calibration_path)
         if loaded is not None:
-            small_shape, big_shape = loaded
-        else:
-            small_shape, big_shape = create_default_shapes(width, height)
-        return {"small": small_shape, "big": big_shape}
+            return loaded
+        return create_default_grid(width, height)
 
-    def save_shapes(self) -> None:
-        save_calibration(self.calibration_path, self.shapes["small"], self.shapes["big"])
+    def save_grid(self) -> None:
+        save_calibration(self.calibration_path, self.grid)
+
+    def _add_horizontal_line(self, after_row: int | None = None) -> None:
+        new_row = insert_horizontal_line(self.grid, after_row=after_row)
+        self.last_touched = ("vertex", new_row, 0)
+        self.selected_point = None
+        self.dragging = False
+        self.renderer.invalidate_geometry()
+
+    def _remove_horizontal_line(self, row: int | None = None) -> None:
+        if row is None and self.last_touched is not None:
+            kind, touched_row, _ = self.last_touched
+            if kind in ("vertex", "h_control") and 0 < touched_row < self.grid["rows"] - 1:
+                row = touched_row
+        if remove_horizontal_line(self.grid, row=row):
+            self.last_touched = None
+            self.selected_point = None
+            self.dragging = False
+            self.renderer.invalidate_geometry()
+
+    def _add_vertical_line(self, after_col: int | None = None) -> None:
+        new_col = insert_vertical_line(self.grid, after_col=after_col)
+        self.last_touched = ("vertex", 0, new_col)
+        self.selected_point = None
+        self.dragging = False
+        self.renderer.invalidate_geometry()
+
+    def _remove_vertical_line(self, col: int | None = None) -> None:
+        if col is None and self.last_touched is not None:
+            kind, _, touched_col = self.last_touched
+            if kind in ("vertex", "v_control") and 0 < touched_col < self.grid["cols"]:
+                col = touched_col
+        if remove_vertical_line(self.grid, col=col):
+            self.last_touched = None
+            self.selected_point = None
+            self.dragging = False
+            self.renderer.invalidate_geometry()
 
     def run(self) -> None:
         """Lance la boucle principale Pygame jusqu'à fermeture."""
@@ -131,28 +169,49 @@ class ProjectionApp:
             idx = self.media_manager.selected_index
             if self.media_manager.load_index(idx, now_ms=pygame.time.get_ticks()):
                 self.show_image = True
-                self.renderer.invalidate()
+                self.renderer.invalidate_frame()
             return
 
         if ev.key == pygame.K_s:
-            self.save_shapes()
+            self.save_grid()
             return
 
-        if (
-            ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN)
-            and self.last_touched is not None
-            and not self.show_image
-        ):
-            name, kind, idx = self.last_touched
-            distance = 10 if ev.mod & pygame.KMOD_SHIFT else 1
-            dx, dy = {
-                pygame.K_LEFT: (-distance, 0),
-                pygame.K_RIGHT: (distance, 0),
-                pygame.K_UP: (0, -distance),
-                pygame.K_DOWN: (0, distance),
-            }[ev.key]
-            move_shape_point(self.shapes[name], kind, idx, dx, dy)
-            self.renderer.invalidate()
+        if ev.key == pygame.K_SPACE and not self.media_menu_open:
+            if self.media_manager.current_frame is not None:
+                self.show_image = not self.show_image
+            return
+
+        if not self.show_image and not self.media_menu_open:
+            shift = bool(ev.mod & pygame.KMOD_SHIFT)
+            if ev.key == pygame.K_h:
+                if shift:
+                    self._remove_horizontal_line()
+                else:
+                    self._add_horizontal_line()
+                return
+
+            if ev.key == pygame.K_v:
+                if shift:
+                    self._remove_vertical_line()
+                else:
+                    self._add_vertical_line()
+                return
+
+            if (
+                ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN)
+                and self.last_touched is not None
+                and get_grid_point(self.grid, self.last_touched) is not None
+            ):
+                kind, row, col = self.last_touched
+                distance = 10 if shift else 1
+                dx, dy = {
+                    pygame.K_LEFT: (-distance, 0),
+                    pygame.K_RIGHT: (distance, 0),
+                    pygame.K_UP: (0, -distance),
+                    pygame.K_DOWN: (0, distance),
+                }[ev.key]
+                move_grid_point(self.grid, kind, row, col, dx, dy)
+                self.renderer.invalidate_geometry()
 
     def _navigate_media_list(self, step: int) -> None:
         files = self.media_manager.files
@@ -182,7 +241,7 @@ class ProjectionApp:
             return
 
         if ev.button == 1 and self.layout.btn_save.collidepoint((mx, my)):
-            self.save_shapes()
+            self.save_grid()
             return
 
         if ev.button == 1 and self.layout.btn_apply.collidepoint((mx, my)):
@@ -191,6 +250,20 @@ class ProjectionApp:
             return
 
         if not self.show_image:
+            if ev.button == 1:
+                if self.layout.btn_h_plus.collidepoint((mx, my)):
+                    self._add_horizontal_line()
+                    return
+                if self.layout.btn_h_minus.collidepoint((mx, my)):
+                    self._remove_horizontal_line()
+                    return
+                if self.layout.btn_v_plus.collidepoint((mx, my)):
+                    self._add_vertical_line()
+                    return
+                if self.layout.btn_v_minus.collidepoint((mx, my)):
+                    self._remove_vertical_line()
+                    return
+
             self._handle_edit_click(mx, my, ev.button)
 
     def _handle_media_panel_click(self, mx: int, my: int) -> None:
@@ -206,29 +279,46 @@ class ProjectionApp:
             media_index = self.media_scroll + row
             if self.media_manager.load_index(media_index, now_ms=pygame.time.get_ticks()):
                 self.show_image = True
-                self.renderer.invalidate()
+                self.renderer.invalidate_frame()
 
     def _handle_edit_click(self, mx: int, my: int, button: int) -> None:
         hit_radius = self.layout.point_radius * 2
 
         if button == 3:
-            hit = find_point_hit(self.shapes, mx, my, hit_radius, right_click_mode=True)
+            hit = find_grid_point_hit(self.grid, mx, my, hit_radius, right_click_mode=True)
             if hit is None:
                 return
-            name, kind, idx = hit
-            shape = self.shapes[name]
-            if kind == "control":
-                split_curve_at_control(shape, idx)
-                self.last_touched = (name, "vertex", idx + 1)
-            else:
-                previous_edge = (idx - 1) % len(shape["vertices"])
-                merge_curve_at_manual_vertex(shape, idx)
-                self.last_touched = (name, "control", previous_edge)
-            self.renderer.invalidate()
+            kind, row, col = hit
+            if kind == "h_control":
+                # Clic droit sur un point de contrôle horizontal -> ajoute une ligne verticale
+                new_col = insert_vertical_line(self.grid, after_col=col)
+                self.last_touched = ("vertex", row, new_col)
+                self.renderer.invalidate_geometry()
+                return
+            if kind == "v_control":
+                # Clic droit sur un point de contrôle vertical -> ajoute une ligne horizontale
+                new_row = insert_horizontal_line(self.grid, after_row=row)
+                self.last_touched = ("vertex", new_row, col)
+                self.renderer.invalidate_geometry()
+                return
+            if kind == "vertex":
+                # Clic droit sur un sommet manuel -> supprime la ligne H ou V correspondante
+                is_row_m = self.grid["row_manual"][row]
+                is_col_m = col > 0 and self.grid["col_manual"][col]
+                shift = bool(pygame.key.get_mods() & pygame.KMOD_SHIFT)
+                if is_row_m and is_col_m:
+                    if shift:
+                        self._remove_horizontal_line(row=row)
+                    else:
+                        self._remove_vertical_line(col=col)
+                elif is_row_m:
+                    self._remove_horizontal_line(row=row)
+                elif is_col_m:
+                    self._remove_vertical_line(col=col)
             return
 
         if button == 1:
-            hit = find_point_hit(self.shapes, mx, my, hit_radius, right_click_mode=False)
+            hit = find_grid_point_hit(self.grid, mx, my, hit_radius, right_click_mode=False)
             if hit is not None:
                 self.selected_point = hit
                 self.last_touched = hit
@@ -237,12 +327,13 @@ class ProjectionApp:
     def _handle_mouse_motion(self, ev: pygame.event.Event) -> None:
         if not (self.dragging and self.selected_point is not None and not self.show_image):
             return
+        point = get_grid_point(self.grid, self.selected_point)
+        if point is None:
+            return
         mx, my = ev.pos
-        name, kind, idx = self.selected_point
-        shape = self.shapes[name]
-        point = shape["vertices"][idx] if kind == "vertex" else shape["controls"][idx]
-        move_shape_point(shape, kind, idx, mx - point[0], my - point[1])
-        self.renderer.invalidate()
+        kind, row, col = self.selected_point
+        move_grid_point(self.grid, kind, row, col, mx - point[0], my - point[1])
+        self.renderer.invalidate_geometry()
 
     def _handle_mouse_wheel(self, ev: pygame.event.Event) -> None:
         if not self.media_menu_open:
@@ -254,14 +345,13 @@ class ProjectionApp:
     def _update(self) -> None:
         if self.show_image:
             if self.media_manager.update_video_frame(pygame.time.get_ticks()):
-                self.renderer.invalidate()
+                self.renderer.invalidate_frame()
 
     def _render(self) -> None:
         if self.show_image and self.media_manager.current_frame is not None:
             surface = self.renderer.get_surface(
                 self.media_manager.current_frame,
-                self.shapes["big"],
-                self.shapes["small"],
+                self.grid,
             )
             self.screen.blit(surface, (0, 0))
         else:
@@ -270,11 +360,18 @@ class ProjectionApp:
                 self.screen,
                 self.font,
                 self.layout,
-                self.shapes["big"],
-                self.shapes["small"],
+                self.grid,
+                selected_ref=self.last_touched,
             )
 
-        draw_toolbar(self.screen, self.font, self.layout, self.show_image)
+        draw_toolbar(
+            self.screen,
+            self.font,
+            self.layout,
+            self.show_image,
+            rows=self.grid["rows"],
+            cols=self.grid["cols"],
+        )
 
         if self.media_menu_open:
             draw_media_panel(

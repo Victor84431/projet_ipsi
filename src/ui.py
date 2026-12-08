@@ -1,4 +1,4 @@
-"""Layout et dessin de l'interface Pygame (overlay de calibration, boutons, panneau médias)."""
+"""Layout et dessin de l'interface Pygame (grille H/V, boutons, panneau médias)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import pygame
 
 from src import config
-from src.geometry import ShapeDict, parabola_through_three
+from src.geometry import GridDict, PointRef, parabola_through_three
 from src.media_manager import MediaManager
 
 
@@ -20,6 +20,12 @@ class UILayout:
     point_radius: int
     btn_save: pygame.Rect
     btn_apply: pygame.Rect
+    btn_h_minus: pygame.Rect
+    badge_h: pygame.Rect
+    btn_h_plus: pygame.Rect
+    btn_v_minus: pygame.Rect
+    badge_v: pygame.Rect
+    btn_v_plus: pygame.Rect
     btn_media: pygame.Rect
     media_panel: pygame.Rect
     media_folder_btn: pygame.Rect
@@ -28,7 +34,26 @@ class UILayout:
 
     @classmethod
     def from_screen_size(cls, width: int, height: int) -> "UILayout":
-        btn_w, btn_h = 180, 40
+        btn_h = 40
+        y = 20
+        x = 20
+
+        btn_save = pygame.Rect(x, y, 150, btn_h)
+        x = btn_save.right + 10
+        btn_apply = pygame.Rect(x, y, 150, btn_h)
+        x = btn_apply.right + 18
+
+        # Contrôles lignes horizontales (- H | H: N | + H)
+        btn_h_minus = pygame.Rect(x, y, 42, btn_h)
+        badge_h = pygame.Rect(btn_h_minus.right + 2, y, 68, btn_h)
+        btn_h_plus = pygame.Rect(badge_h.right + 2, y, 42, btn_h)
+        x = btn_h_plus.right + 14
+
+        # Contrôles lignes verticales (- V | V: N | + V)
+        btn_v_minus = pygame.Rect(x, y, 42, btn_h)
+        badge_v = pygame.Rect(btn_v_minus.right + 2, y, 68, btn_h)
+        btn_v_plus = pygame.Rect(badge_v.right + 2, y, 42, btn_h)
+
         panel = pygame.Rect(width - 380, 72, 360, height - 92)
         folder_btn = pygame.Rect(panel.x + 14, panel.y + 42, panel.width - 28, 38)
         media_list = pygame.Rect(
@@ -40,10 +65,16 @@ class UILayout:
         return cls(
             width=width,
             height=height,
-            point_radius=max(6, int(min(width, height) * 0.01)),
-            btn_save=pygame.Rect(20, 20, btn_w, btn_h),
-            btn_apply=pygame.Rect(20 + btn_w + 10, 20, btn_w, btn_h),
-            btn_media=pygame.Rect(width - 130, 20, 110, 40),
+            point_radius=max(6, int(min(width, height) * 0.009)),
+            btn_save=btn_save,
+            btn_apply=btn_apply,
+            btn_h_minus=btn_h_minus,
+            badge_h=badge_h,
+            btn_h_plus=btn_h_plus,
+            btn_v_minus=btn_v_minus,
+            badge_v=badge_v,
+            btn_v_plus=btn_v_plus,
+            btn_media=pygame.Rect(width - 130, y, 110, btn_h),
             media_panel=panel,
             media_folder_btn=folder_btn,
             media_list=media_list,
@@ -58,58 +89,96 @@ def draw_calibration_overlay(
     screen: pygame.Surface,
     font: pygame.font.Font,
     layout: UILayout,
-    big_shape: ShapeDict,
-    small_shape: ShapeDict,
+    grid: GridDict,
+    selected_ref: PointRef | None = None,
 ) -> None:
-    """Dessine les polygones, courbes paraboliques et poignées de calibration."""
+    """Dessine les lignes brisées H (anneaux), V (rayons), paraboles et poignées."""
     radius = layout.point_radius
-    shapes_with_colors = (
-        (big_shape, config.COLOR_BIG_OUTLINE),
-        (small_shape, config.COLOR_SMALL_OUTLINE),
-    )
+    ctrl_radius = max(4, int(radius * 0.78))
+    rows = grid["rows"]
+    cols = grid["cols"]
+    vertices = grid["vertices"]
+    h_controls = grid["h_controls"]
+    v_controls = grid["v_controls"]
 
-    for shape, outline_color in shapes_with_colors:
-        vertices = shape["vertices"]
-        pygame.draw.lines(screen, outline_color, True, vertices, 2)
+    # 1. Polylignes droites de référence (H et V)
+    for r in range(rows):
+        pts = [(int(p[0]), int(p[1])) for p in vertices[r]]
+        pygame.draw.lines(screen, config.COLOR_H_OUTLINE, True, pts, 1)
 
-        for i, control in enumerate(shape["controls"]):
-            pygame.draw.circle(
-                screen,
-                config.COLOR_CONTROL_PT,
-                (int(control[0]), int(control[1])),
-                max(4, int(radius // 1.2)),
-            )
+    for c in range(cols):
+        pts = [(int(vertices[r][c][0]), int(vertices[r][c][1])) for r in range(rows)]
+        pygame.draw.lines(screen, config.COLOR_V_OUTLINE, False, pts, 1)
+
+    # 2. Courbes paraboliques verticales (vertes) + points de contrôle verticaux (cyan)
+    for r in range(rows - 1):
+        for c in range(cols):
+            ctrl = v_controls[r][c]
             curve = parabola_through_three(
-                vertices[i],
-                control,
-                vertices[(i + 1) % len(vertices)],
+                vertices[r][c],
+                ctrl,
+                vertices[r + 1][c],
                 samples=config.CURVE_PREVIEW_SAMPLES,
-                strict=False,
+                strict=True,
             )
             if curve:
                 pygame.draw.lines(
                     screen,
-                    config.COLOR_CURVE,
+                    config.COLOR_V_CURVE,
                     False,
                     [(int(x), int(y)) for x, y in curve],
                     2,
                 )
+            center = (int(ctrl[0]), int(ctrl[1]))
+            pygame.draw.circle(screen, config.COLOR_V_CONTROL_PT, center, ctrl_radius)
+            if selected_ref == ("v_control", r, c):
+                pygame.draw.circle(screen, config.COLOR_SELECTED_RING, center, ctrl_radius + 3, 2)
 
-        for i, vertex in enumerate(vertices):
-            center = (int(vertex[0]), int(vertex[1]))
-            pygame.draw.circle(screen, config.COLOR_VERTEX_PT, center, max(5, radius))
-            if shape["manual_vertices"][i]:
-                pygame.draw.circle(
-                    screen, config.COLOR_MANUAL_VERTEX_RING, center, max(5, radius) + 2, 2
+    # 3. Courbes paraboliques horizontales (rouges) + points de contrôle horizontaux (bleus)
+    for r in range(rows):
+        for c in range(cols):
+            ctrl = h_controls[r][c]
+            curve = parabola_through_three(
+                vertices[r][c],
+                ctrl,
+                vertices[r][(c + 1) % cols],
+                samples=config.CURVE_PREVIEW_SAMPLES,
+                strict=True,
+            )
+            if curve:
+                pygame.draw.lines(
+                    screen,
+                    config.COLOR_H_CURVE,
+                    False,
+                    [(int(x), int(y)) for x, y in curve],
+                    2,
                 )
+            center = (int(ctrl[0]), int(ctrl[1]))
+            pygame.draw.circle(screen, config.COLOR_H_CONTROL_PT, center, ctrl_radius)
+            if selected_ref == ("h_control", r, c):
+                pygame.draw.circle(screen, config.COLOR_SELECTED_RING, center, ctrl_radius + 3, 2)
+
+    # 4. Sommets (jaunes, cerclés d'orange si ligne ajoutée, cerclés de blanc si sélectionnés)
+    v_radius = max(5, radius)
+    for r in range(rows):
+        for c in range(cols):
+            center = (int(vertices[r][c][0]), int(vertices[r][c][1]))
+            pygame.draw.circle(screen, config.COLOR_VERTEX_PT, center, v_radius)
+            is_manual = grid["row_manual"][r] or (c > 0 and grid["col_manual"][c])
+            if is_manual:
+                pygame.draw.circle(
+                    screen, config.COLOR_MANUAL_VERTEX_RING, center, v_radius + 2, 2
+                )
+            if selected_ref == ("vertex", r, c):
+                pygame.draw.circle(screen, config.COLOR_SELECTED_RING, center, v_radius + 5, 2)
 
     hint = font.render(
-        "Click point, then arrows to move (Shift: 10px). "
-        "Right-click blue: split; orange-ringed yellow: merge. S: save.",
+        "Glisser ou flèches (Shift: 10px) | Clic droit bleu: +V, cyan: +H, orange: supprimer | "
+        "H/V (+Shift: -) | Espace: image | S: sauver",
         True,
         config.COLOR_HINT_TEXT,
     )
-    screen.blit(hint, (20, layout.height - 40))
+    screen.blit(hint, (20, layout.height - 36))
 
 
 def draw_toolbar(
@@ -117,8 +186,10 @@ def draw_toolbar(
     font: pygame.font.Font,
     layout: UILayout,
     show_image: bool,
+    rows: int,
+    cols: int,
 ) -> None:
-    """Dessine les boutons principaux (Save, Apply/Hide, SOURCE)."""
+    """Dessine les boutons principaux (Save, Apply/Hide, H +/-, V +/-, SOURCE)."""
     _draw_button(screen, font, layout.btn_save, "Save matrix")
     _draw_button(
         screen,
@@ -126,6 +197,27 @@ def draw_toolbar(
         layout.btn_apply,
         "Hide Image" if show_image else "Apply Image",
     )
+
+    if not show_image:
+        _draw_button(
+            screen,
+            font,
+            layout.btn_h_minus,
+            "-H",
+            enabled=rows > config.MIN_HORIZONTAL_LINES,
+        )
+        _draw_badge(screen, font, layout.badge_h, f"H: {rows}")
+        _draw_button(screen, font, layout.btn_h_plus, "+H")
+
+        _draw_button(
+            screen,
+            font,
+            layout.btn_v_minus,
+            "-V",
+            enabled=cols > config.MIN_VERTICAL_LINES,
+        )
+        _draw_badge(screen, font, layout.badge_v, f"V: {cols}")
+        _draw_button(screen, font, layout.btn_v_plus, "+V")
 
     media_btn_surf = pygame.Surface(layout.btn_media.size, pygame.SRCALPHA)
     pygame.draw.rect(media_btn_surf, config.COLOR_MEDIA_BTN_BG, media_btn_surf.get_rect())
@@ -202,8 +294,30 @@ def _draw_button(
     font: pygame.font.Font,
     rect: pygame.Rect,
     label: str,
+    *,
+    enabled: bool = True,
 ) -> None:
-    pygame.draw.rect(screen, config.COLOR_BTN_BG, rect)
+    bg = config.COLOR_BTN_BG if enabled else config.COLOR_BTN_DISABLED_BG
+    fg = config.COLOR_BTN_TEXT if enabled else config.COLOR_BTN_DISABLED_TEXT
+    pygame.draw.rect(screen, bg, rect)
+    text_surf = font.render(label, True, fg)
+    screen.blit(
+        text_surf,
+        (
+            rect.centerx - text_surf.get_width() // 2,
+            rect.centery - text_surf.get_height() // 2,
+        ),
+    )
+
+
+def _draw_badge(
+    screen: pygame.Surface,
+    font: pygame.font.Font,
+    rect: pygame.Rect,
+    label: str,
+) -> None:
+    pygame.draw.rect(screen, config.COLOR_BADGE_BG, rect)
+    pygame.draw.rect(screen, config.COLOR_BADGE_BORDER, rect, 1)
     text_surf = font.render(label, True, config.COLOR_BTN_TEXT)
     screen.blit(
         text_surf,
