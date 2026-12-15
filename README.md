@@ -50,11 +50,12 @@ python main.py --force-1080 --media ville.png --sources ./sources --calibration 
 
 ## Commandes & raccourcis
 
-- **Clic gauche + glisser** : déplacer un sommet (jaune) ou un point de contrôle (bleu).
+- **Clic gauche + glisser** : déplacer un sommet (jaune), un point de contrôle horizontal (bleu) ou un point de contrôle vertical (cyan).
 - **Flèches directionnelles** : déplacer le dernier point sélectionné de 1 px (**Shift + Flèches** : 10 px).
-- **Clic droit sur un point bleu** : scinder le segment (crée un sommet manuel cerclé d'orange).
-- **Clic droit sur un sommet manuel** : fusionner les deux segments adjacents.
-- **Touche `S`** ou bouton **Save matrix** : sauvegarder la calibration dans `data/proj_points_screen.json`.
-- **Apply Image / Hide Image** : basculer entre la vue calibration et la projection déformée.
-- **SOURCE** : ouvrir le panneau latéral pour changer de média (images `.png`, `.jpg`, `.bmp` ou vidéos `.mp4`) ou changer de dossier source.
+- **Ajouter / supprimer une ligne horizontale (anneau)** : boutons **`+H`** / **`-H`**, touches **`H`** / **`Shift + H`**, ou **clic droit sur un point de contrôle cyan**.
+- **Ajouter / supprimer une ligne verticale (rayon)** : boutons **`+V`** / **`-V`**, touches **`V`** / **`Shift + V`**, ou **clic droit sur un point de contrôle bleu**.
+- **Clic droit sur un sommet cerclé d'orange** : supprimer la ligne ajoutée correspondante (**Shift + clic droit** : supprime la ligne horizontale en priorité si le sommet est à l'intersection de deux lignes ajoutées).
+- **Touche `S`** ou bouton **Save matrix** : sauvegarder la grille de calibration dans `data/proj_points_screen.json`.
+- **Touche `Espace`** ou bouton **Apply Image / Hide Image** : basculer entre la vue calibration et la projection déformée.
+- **SOURCE** : ouvrir le panneau latéral pour changer de média (images `.png`, `.jpg`, `.bmp` ou vidéos `.mp4`, navigation possible avec `Haut`/`Bas` et `Entrée`) ou changer de dossier source.
 - **Échap** : fermer le panneau `SOURCE` ou quitter l'application.

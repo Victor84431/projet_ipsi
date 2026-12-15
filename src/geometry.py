@@ -6,7 +6,12 @@ from typing import Any
 
 import numpy as np
 
-from src.config import MIN_HORIZONTAL_LINES, MIN_VERTICAL_LINES
+from src.config import (
+    CONTROL_T_MAX,
+    CONTROL_T_MIN,
+    MIN_HORIZONTAL_LINES,
+    MIN_VERTICAL_LINES,
+)
 
 Point2D = tuple[float, float]
 GridDict = dict[str, Any]
@@ -61,7 +66,7 @@ def parabola_through_three(p0, p1, p2, samples: int = 40, strict: bool = True) -
 
 
 def constrain_control(start, end, point) -> list[float]:
-    """Projette un point de contrôle sur la médiatrice du segment [start, end]."""
+    """Projette un sommet de courbure (apex) sur la médiatrice du segment [start, end]."""
     start_arr = np.asarray(start, dtype=float)
     end_arr = np.asarray(end, dtype=float)
     point_arr = np.asarray(point, dtype=float)
@@ -80,6 +85,120 @@ def constrain_control(start, end, point) -> list[float]:
 def midpoint_2d(p0, p1) -> list[float]:
     """Milieu de deux points 2D."""
     return [(float(p0[0]) + float(p1[0])) * 0.5, (float(p0[1]) + float(p1[1])) * 0.5]
+
+
+def _clamp_control_t(t: float) -> float:
+    return float(np.clip(float(t), CONTROL_T_MIN, CONTROL_T_MAX))
+
+
+def _segment_basis(start, end) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Retourne (p0, midpoint, tangent, normal, length) du segment [start, end]."""
+    p0 = np.asarray(start, dtype=float)
+    p2 = np.asarray(end, dtype=float)
+    edge = p2 - p0
+    length = float(np.linalg.norm(edge))
+    midpoint = (p0 + p2) * 0.5
+    if length < 1e-6:
+        return p0, midpoint, np.array([1.0, 0.0]), np.array([0.0, 1.0]), 0.0
+    tangent = edge / length
+    normal = np.array([-edge[1], edge[0]], dtype=float) / length
+    return p0, midpoint, tangent, normal, length
+
+
+def control_point_on_curve(start, apex, end, param_s: float) -> list[float]:
+    """Position 2D du point de contrôle glissant sur la parabole (param_s dans [0, 1])."""
+    x, y = parabola_point(start, apex, end, 2.0 * float(param_s) - 1.0)
+    return [x, y]
+
+
+def get_h_control_pos(grid: GridDict, row: int, col: int) -> list[float]:
+    """Position écran du point de contrôle horizontal (bleu foncé) sur la courbe rouge."""
+    cols = grid["cols"]
+    return control_point_on_curve(
+        grid["vertices"][row][col],
+        grid["h_controls"][row][col],
+        grid["vertices"][row][(col + 1) % cols],
+        grid["h_control_u"][row][col],
+    )
+
+
+def get_v_control_pos(grid: GridDict, row: int, col: int) -> list[float]:
+    """Position écran du point de contrôle vertical (cyan) sur la courbe verte."""
+    return control_point_on_curve(
+        grid["vertices"][row][col],
+        grid["v_controls"][row][col],
+        grid["vertices"][row + 1][col],
+        grid["v_control_t"][row][col],
+    )
+
+
+def _solve_control_from_target(
+    start,
+    end,
+    old_apex,
+    old_param: float,
+    target_xy,
+    *,
+    slide_only: bool = False,
+) -> tuple[list[float], float, bool]:
+    """Met à jour (apex, param_s) à partir d'une cible écran (ex. curseur souris).
+
+    - La courbe est entièrement définie par la hauteur perpendiculaire H de `apex` :
+      y_perp(s) = 4 * H * s * (1 - s).
+    - Glisser le long de la courbe change uniquement `param_s` (H reste invariant).
+    - Modifier la hauteur par rapport à la corde met à jour `H` pour que la courbe
+      passe exactement par le point cible.
+    - Si `slide_only=True`, H est verrouillé : seule la translation sur la courbe change.
+    """
+    p0, midpoint, tangent, normal, length = _segment_basis(start, end)
+    if length < 1e-6:
+        return [float(old_apex[0]), float(old_apex[1])], _clamp_control_t(old_param), False
+
+    target = np.asarray(target_xy, dtype=float)
+    new_param = _clamp_control_t(float(np.dot(target - p0, tangent)) / length)
+
+    if slide_only:
+        return [float(old_apex[0]), float(old_apex[1])], new_param, False
+
+    h_target = float(np.dot(target - p0, normal))
+    factor = 4.0 * new_param * (1.0 - new_param)
+    new_height = h_target / factor
+    new_apex = (midpoint + normal * new_height).tolist()
+    changed = (
+        abs(new_apex[0] - float(old_apex[0])) > 1e-6
+        or abs(new_apex[1] - float(old_apex[1])) > 1e-6
+    )
+    return new_apex, new_param, changed
+
+
+def _step_control_local(
+    start,
+    end,
+    old_apex,
+    old_param: float,
+    dx: float,
+    dy: float,
+) -> tuple[list[float], float, bool]:
+    """Déplace un point de contrôle par pas (flèches) en découplant translation et hauteur.
+
+    - La composante tangentielle translate le point sur la courbe sans modifier la courbure.
+    - La composante normale modifie uniquement la hauteur (équation de la courbe).
+    """
+    _, midpoint, tangent, normal, length = _segment_basis(start, end)
+    if length < 1e-6:
+        return [float(old_apex[0]), float(old_apex[1])], _clamp_control_t(old_param), False
+
+    delta = np.array([dx, dy], dtype=float)
+    ds = float(np.dot(delta, tangent))
+    dn = float(np.dot(delta, normal))
+
+    new_param = _clamp_control_t(float(old_param) + ds / length)
+    if abs(dn) < 1e-9:
+        return [float(old_apex[0]), float(old_apex[1])], new_param, False
+
+    old_height = float(np.dot(np.asarray(old_apex, dtype=float) - midpoint, normal))
+    new_apex = (midpoint + normal * (old_height + dn)).tolist()
+    return new_apex, new_param, True
 
 
 def evaluate_coons_cell(
@@ -123,8 +242,8 @@ def evaluate_coons_cell(
     return ruled_v + ruled_u - bilinear
 
 
-def _coons_cell_center(grid: GridDict, row: int, col: int) -> list[float]:
-    """Point central (s=0.5, t=0.5) du patch de Coons de la cellule (row, col)."""
+def _coons_cell_point(grid: GridDict, row: int, col: int, s: float, t: float) -> list[float]:
+    """Point du patch de Coons de la cellule (row, col) évalué en (s, t) dans [0, 1]^2."""
     cols = grid["cols"]
     next_c = (col + 1) % cols
 
@@ -133,13 +252,29 @@ def _coons_cell_center(grid: GridDict, row: int, col: int) -> list[float]:
     p01 = np.asarray(grid["vertices"][row + 1][col], dtype=float)
     p11 = np.asarray(grid["vertices"][row + 1][next_c], dtype=float)
 
-    t_mid = np.asarray(grid["h_controls"][row][col], dtype=float)
-    b_mid = np.asarray(grid["h_controls"][row + 1][col], dtype=float)
-    l_mid = np.asarray(grid["v_controls"][row][col], dtype=float)
-    r_mid = np.asarray(grid["v_controls"][row][next_c], dtype=float)
+    top_s = _parabola_point_arr(
+        p00, np.asarray(grid["h_controls"][row][col], dtype=float), p10, 2.0 * s - 1.0
+    )
+    bot_s = _parabola_point_arr(
+        p01, np.asarray(grid["h_controls"][row + 1][col], dtype=float), p11, 2.0 * s - 1.0
+    )
+    left_t = _parabola_point_arr(
+        p00, np.asarray(grid["v_controls"][row][col], dtype=float), p01, 2.0 * t - 1.0
+    )
+    right_t = _parabola_point_arr(
+        p10, np.asarray(grid["v_controls"][row][next_c], dtype=float), p11, 2.0 * t - 1.0
+    )
 
-    center = 0.5 * (t_mid + b_mid + l_mid + r_mid) - 0.25 * (p00 + p10 + p01 + p11)
-    return [float(center[0]), float(center[1])]
+    ruled_v = (1.0 - t) * top_s + t * bot_s
+    ruled_u = (1.0 - s) * left_t + s * right_t
+    bilinear = (
+        (1.0 - s) * (1.0 - t) * p00
+        + s * (1.0 - t) * p10
+        + (1.0 - s) * t * p01
+        + s * t * p11
+    )
+    pt = ruled_v + ruled_u - bilinear
+    return [float(pt[0]), float(pt[1])]
 
 
 def create_default_grid(
@@ -189,6 +324,8 @@ def create_default_grid(
         "vertices": vertices,
         "h_controls": h_controls,
         "v_controls": v_controls,
+        "h_control_u": [[0.5] * cols for _ in range(rows)],
+        "v_control_t": [[0.5] * cols for _ in range(rows - 1)],
         "row_manual": [0 < r < rows - 1 for r in range(rows)],
         "col_manual": [False] * cols,
     }
@@ -318,6 +455,8 @@ def grid_from_legacy_shapes(small_raw: ShapeDict, big_raw: ShapeDict) -> GridDic
         "vertices": [outer_v, inner_v],
         "h_controls": [outer_c, inner_c],
         "v_controls": v_controls,
+        "h_control_u": [[0.5] * cols for _ in range(2)],
+        "v_control_t": [[0.5] * cols],
         "row_manual": [False, False],
         "col_manual": col_manual,
     }
@@ -361,6 +500,22 @@ def normalize_loaded_grid(saved_grid: GridDict) -> GridDict:
         for r in range(rows - 1)
     ]
 
+    raw_hu = saved_grid.get("h_control_u")
+    if raw_hu is None:
+        h_control_u = [[0.5] * cols for _ in range(rows)]
+    else:
+        if len(raw_hu) != rows or any(len(row) != cols for row in raw_hu):
+            raise ValueError("Dimensions de 'h_control_u' incohérentes avec rows/cols.")
+        h_control_u = [[_clamp_control_t(v) for v in row] for row in raw_hu]
+
+    raw_vt = saved_grid.get("v_control_t")
+    if raw_vt is None:
+        v_control_t = [[0.5] * cols for _ in range(rows - 1)]
+    else:
+        if len(raw_vt) != rows - 1 or any(len(row) != cols for row in raw_vt):
+            raise ValueError("Dimensions de 'v_control_t' incohérentes avec rows/cols.")
+        v_control_t = [[_clamp_control_t(v) for v in row] for row in raw_vt]
+
     row_v = [float(v) for v in saved_grid.get("row_v", np.linspace(0.0, 1.0, rows))]
     col_u = [float(u) for u in saved_grid.get("col_u", np.linspace(0.0, 1.0, cols, endpoint=False))]
     if len(row_v) != rows or len(col_u) != cols:
@@ -383,13 +538,15 @@ def normalize_loaded_grid(saved_grid: GridDict) -> GridDict:
         "vertices": vertices,
         "h_controls": h_controls,
         "v_controls": v_controls,
+        "h_control_u": h_control_u,
+        "v_control_t": v_control_t,
         "row_manual": row_manual,
         "col_manual": col_manual,
     }
 
 
 def insert_horizontal_line(grid: GridDict, after_row: int | None = None) -> int:
-    """Insère une nouvelle ligne brisée horizontale (anneau) entre after_row et after_row + 1."""
+    """Insère une nouvelle ligne brisée horizontale (anneau) au niveau des points cyan."""
     rows = grid["rows"]
     cols = grid["cols"]
     row_v = grid["row_v"]
@@ -399,8 +556,17 @@ def insert_horizontal_line(grid: GridDict, after_row: int | None = None) -> int:
         after_row = int(np.argmax(gaps))
     after_row = max(0, min(after_row, rows - 2))
 
-    # Pré-calcule les centres Coons avant modification de la grille
-    cell_centers = [_coons_cell_center(grid, after_row, c) for c in range(cols)]
+    split_ts = [float(grid["v_control_t"][after_row][c]) for c in range(cols)]
+    cell_points = [
+        _coons_cell_point(
+            grid,
+            after_row,
+            c,
+            0.5,
+            0.5 * (split_ts[c] + split_ts[(c + 1) % cols]),
+        )
+        for c in range(cols)
+    ]
 
     new_vertices: list[list[float]] = []
     upper_v_controls: list[list[float]] = []
@@ -408,28 +574,35 @@ def insert_horizontal_line(grid: GridDict, after_row: int | None = None) -> int:
 
     for c in range(cols):
         p_top = grid["vertices"][after_row][c]
-        p_ctrl = grid["v_controls"][after_row][c]
+        v_apex = grid["v_controls"][after_row][c]
         p_bot = grid["vertices"][after_row + 1][c]
+        s_t = split_ts[c]
 
-        split_v = [float(p_ctrl[0]), float(p_ctrl[1])]
-        up_ctrl = constrain_control(p_top, split_v, parabola_point(p_top, p_ctrl, p_bot, -0.5))
-        low_ctrl = constrain_control(split_v, p_bot, parabola_point(p_top, p_ctrl, p_bot, 0.5))
+        split_v = control_point_on_curve(p_top, v_apex, p_bot, s_t)
+        up_ctrl = constrain_control(p_top, split_v, parabola_point(p_top, v_apex, p_bot, s_t - 1.0))
+        low_ctrl = constrain_control(split_v, p_bot, parabola_point(p_top, v_apex, p_bot, s_t))
 
         new_vertices.append(split_v)
         upper_v_controls.append(up_ctrl)
         lower_v_controls.append(low_ctrl)
 
     new_h_controls = [
-        constrain_control(new_vertices[c], new_vertices[(c + 1) % cols], cell_centers[c])
+        constrain_control(new_vertices[c], new_vertices[(c + 1) % cols], cell_points[c])
         for c in range(cols)
     ]
 
     insert_idx = after_row + 1
+    mean_t = float(np.mean(split_ts))
     grid["vertices"].insert(insert_idx, new_vertices)
     grid["h_controls"].insert(insert_idx, new_h_controls)
+    grid["h_control_u"].insert(insert_idx, [0.5] * cols)
     grid["v_controls"][after_row] = upper_v_controls
     grid["v_controls"].insert(insert_idx, lower_v_controls)
-    grid["row_v"].insert(insert_idx, 0.5 * (row_v[after_row] + row_v[after_row + 1]))
+    grid["v_control_t"][after_row] = [0.5] * cols
+    grid["v_control_t"].insert(insert_idx, [0.5] * cols)
+    grid["row_v"].insert(
+        insert_idx, row_v[after_row] + mean_t * (row_v[after_row + 1] - row_v[after_row])
+    )
     grid["row_manual"].insert(insert_idx, True)
     grid["rows"] = rows + 1
     return insert_idx
@@ -449,18 +622,25 @@ def remove_horizontal_line(grid: GridDict, row: int | None = None) -> bool:
     if not (0 < row < rows - 1):
         return False
 
-    merged_v_controls = [
-        constrain_control(
-            grid["vertices"][row - 1][c],
-            grid["vertices"][row + 1][c],
-            grid["vertices"][row][c],
+    merged_v_controls: list[list[float]] = []
+    merged_v_t: list[float] = []
+    for c in range(cols):
+        p_top = grid["vertices"][row - 1][c]
+        p_bot = grid["vertices"][row + 1][c]
+        mid_init = midpoint_2d(p_top, p_bot)
+        apex, param_t, _ = _solve_control_from_target(
+            p_top, p_bot, mid_init, 0.5, grid["vertices"][row][c], slide_only=False
         )
-        for c in range(cols)
-    ]
+        merged_v_controls.append(apex)
+        merged_v_t.append(param_t)
+
     grid["v_controls"][row - 1] = merged_v_controls
+    grid["v_control_t"][row - 1] = merged_v_t
     del grid["v_controls"][row]
+    del grid["v_control_t"][row]
     del grid["vertices"][row]
     del grid["h_controls"][row]
+    del grid["h_control_u"][row]
     del grid["row_v"][row]
     del grid["row_manual"][row]
     grid["rows"] = rows - 1
@@ -468,7 +648,7 @@ def remove_horizontal_line(grid: GridDict, row: int | None = None) -> bool:
 
 
 def insert_vertical_line(grid: GridDict, after_col: int | None = None) -> int:
-    """Insère une nouvelle ligne brisée verticale (rayon) entre after_col et after_col + 1."""
+    """Insère une nouvelle ligne brisée verticale (rayon) au niveau des points bleu foncé."""
     rows = grid["rows"]
     cols = grid["cols"]
     col_u = grid["col_u"]
@@ -482,34 +662,53 @@ def insert_vertical_line(grid: GridDict, after_col: int | None = None) -> int:
     after_col = max(0, min(after_col, cols - 1))
     next_col = (after_col + 1) % cols
 
-    cell_centers = [_coons_cell_center(grid, r, after_col) for r in range(rows - 1)]
+    split_us = [float(grid["h_control_u"][r][after_col]) for r in range(rows)]
+    cell_points = [
+        _coons_cell_point(
+            grid,
+            r,
+            after_col,
+            0.5 * (split_us[r] + split_us[r + 1]),
+            0.5,
+        )
+        for r in range(rows - 1)
+    ]
 
     insert_idx = after_col + 1
     new_col_vertices: list[list[float]] = []
 
     for r in range(rows):
         p_left = grid["vertices"][r][after_col]
-        p_ctrl = grid["h_controls"][r][after_col]
+        h_apex = grid["h_controls"][r][after_col]
         p_right = grid["vertices"][r][next_col]
+        s_u = split_us[r]
 
-        split_v = [float(p_ctrl[0]), float(p_ctrl[1])]
-        left_ctrl = constrain_control(p_left, split_v, parabola_point(p_left, p_ctrl, p_right, -0.5))
-        right_ctrl = constrain_control(split_v, p_right, parabola_point(p_left, p_ctrl, p_right, 0.5))
+        split_v = control_point_on_curve(p_left, h_apex, p_right, s_u)
+        left_ctrl = constrain_control(
+            p_left, split_v, parabola_point(p_left, h_apex, p_right, s_u - 1.0)
+        )
+        right_ctrl = constrain_control(
+            split_v, p_right, parabola_point(p_left, h_apex, p_right, s_u)
+        )
 
         grid["vertices"][r].insert(insert_idx, split_v)
         grid["h_controls"][r][after_col] = left_ctrl
         grid["h_controls"][r].insert(insert_idx, right_ctrl)
+        grid["h_control_u"][r][after_col] = 0.5
+        grid["h_control_u"][r].insert(insert_idx, 0.5)
         new_col_vertices.append(split_v)
 
     for r in range(rows - 1):
         new_v_ctrl = constrain_control(
-            new_col_vertices[r], new_col_vertices[r + 1], cell_centers[r]
+            new_col_vertices[r], new_col_vertices[r + 1], cell_points[r]
         )
         grid["v_controls"][r].insert(insert_idx, new_v_ctrl)
+        grid["v_control_t"][r].insert(insert_idx, 0.5)
 
     u0 = col_u[after_col]
     u1 = col_u[after_col + 1] if after_col + 1 < cols else 1.0
-    grid["col_u"].insert(insert_idx, 0.5 * (u0 + u1))
+    mean_u = float(np.mean(split_us))
+    grid["col_u"].insert(insert_idx, u0 + mean_u * (u1 - u0))
     grid["col_manual"].insert(insert_idx, True)
     grid["cols"] = cols + 1
     return insert_idx
@@ -534,16 +733,21 @@ def remove_vertical_line(grid: GridDict, col: int | None = None) -> bool:
     next_c = (col + 1) % cols
 
     for r in range(rows):
-        grid["h_controls"][r][prev_c] = constrain_control(
-            grid["vertices"][r][prev_c],
-            grid["vertices"][r][next_c],
-            grid["vertices"][r][col],
+        p_left = grid["vertices"][r][prev_c]
+        p_right = grid["vertices"][r][next_c]
+        mid_init = midpoint_2d(p_left, p_right)
+        apex, param_u, _ = _solve_control_from_target(
+            p_left, p_right, mid_init, 0.5, grid["vertices"][r][col], slide_only=False
         )
+        grid["h_controls"][r][prev_c] = apex
+        grid["h_control_u"][r][prev_c] = param_u
         del grid["vertices"][r][col]
         del grid["h_controls"][r][col]
+        del grid["h_control_u"][r][col]
 
     for r in range(rows - 1):
         del grid["v_controls"][r][col]
+        del grid["v_control_t"][r][col]
 
     del grid["col_u"][col]
     del grid["col_manual"][col]
@@ -551,66 +755,139 @@ def remove_vertical_line(grid: GridDict, col: int | None = None) -> bool:
     return True
 
 
-def move_grid_point(grid: GridDict, kind: str, row: int, col: int, dx: float, dy: float) -> None:
-    """Déplace un sommet ou un point de contrôle (H ou V) tout en maintenant les contraintes."""
+def _reconstrain_adjacent_apexes(grid: GridDict, row: int, col: int) -> None:
+    """Recontraint les sommets de courbure (apex) adjacents au sommet (row, col)."""
     rows = grid["rows"]
+    cols = grid["cols"]
+    for edge_c in ((col - 1) % cols, col):
+        grid["h_controls"][row][edge_c] = constrain_control(
+            grid["vertices"][row][edge_c],
+            grid["vertices"][row][(edge_c + 1) % cols],
+            grid["h_controls"][row][edge_c],
+        )
+    if row > 0:
+        grid["v_controls"][row - 1][col] = constrain_control(
+            grid["vertices"][row - 1][col],
+            grid["vertices"][row][col],
+            grid["v_controls"][row - 1][col],
+        )
+    if row < rows - 1:
+        grid["v_controls"][row][col] = constrain_control(
+            grid["vertices"][row][col],
+            grid["vertices"][row + 1][col],
+            grid["v_controls"][row][col],
+        )
+
+
+def drag_grid_point(
+    grid: GridDict,
+    kind: str,
+    row: int,
+    col: int,
+    target_x: float,
+    target_y: float,
+    *,
+    slide_only: bool = False,
+) -> bool:
+    """Déplace un point de la grille vers une position cible souris.
+
+    Retourne True si la géométrie des courbes (et donc la LUT de rendu) a changé.
+    """
+    cols = grid["cols"]
+
+    if kind == "vertex":
+        grid["vertices"][row][col] = [float(target_x), float(target_y)]
+        _reconstrain_adjacent_apexes(grid, row, col)
+        return True
+
+    if kind == "h_control":
+        new_apex, new_u, changed = _solve_control_from_target(
+            grid["vertices"][row][col],
+            grid["vertices"][row][(col + 1) % cols],
+            grid["h_controls"][row][col],
+            grid["h_control_u"][row][col],
+            (target_x, target_y),
+            slide_only=slide_only,
+        )
+        grid["h_controls"][row][col] = new_apex
+        grid["h_control_u"][row][col] = new_u
+        return changed
+
+    if kind == "v_control":
+        new_apex, new_t, changed = _solve_control_from_target(
+            grid["vertices"][row][col],
+            grid["vertices"][row + 1][col],
+            grid["v_controls"][row][col],
+            grid["v_control_t"][row][col],
+            (target_x, target_y),
+            slide_only=slide_only,
+        )
+        grid["v_controls"][row][col] = new_apex
+        grid["v_control_t"][row][col] = new_t
+        return changed
+
+    return False
+
+
+def move_grid_point(
+    grid: GridDict,
+    kind: str,
+    row: int,
+    col: int,
+    dx: float,
+    dy: float,
+) -> bool:
+    """Déplace un sommet ou un point de contrôle par incrément (flèches directionnelles).
+
+    Retourne True si la géométrie des courbes a été modifiée.
+    """
     cols = grid["cols"]
 
     if kind == "vertex":
         vx, vy = grid["vertices"][row][col]
         grid["vertices"][row][col] = [vx + dx, vy + dy]
-
-        # Recontraindre les 2 contrôles horizontaux adjacents
-        for edge_c in ((col - 1) % cols, col):
-            grid["h_controls"][row][edge_c] = constrain_control(
-                grid["vertices"][row][edge_c],
-                grid["vertices"][row][(edge_c + 1) % cols],
-                grid["h_controls"][row][edge_c],
-            )
-
-        # Recontraindre les contrôles verticaux adjacents (haut et/ou bas)
-        if row > 0:
-            grid["v_controls"][row - 1][col] = constrain_control(
-                grid["vertices"][row - 1][col],
-                grid["vertices"][row][col],
-                grid["v_controls"][row - 1][col],
-            )
-        if row < rows - 1:
-            grid["v_controls"][row][col] = constrain_control(
-                grid["vertices"][row][col],
-                grid["vertices"][row + 1][col],
-                grid["v_controls"][row][col],
-            )
-        return
+        _reconstrain_adjacent_apexes(grid, row, col)
+        return True
 
     if kind == "h_control":
-        cx, cy = grid["h_controls"][row][col]
-        grid["h_controls"][row][col] = constrain_control(
+        new_apex, new_u, changed = _step_control_local(
             grid["vertices"][row][col],
             grid["vertices"][row][(col + 1) % cols],
-            [cx + dx, cy + dy],
+            grid["h_controls"][row][col],
+            grid["h_control_u"][row][col],
+            dx,
+            dy,
         )
-        return
+        grid["h_controls"][row][col] = new_apex
+        grid["h_control_u"][row][col] = new_u
+        return changed
 
     if kind == "v_control":
-        cx, cy = grid["v_controls"][row][col]
-        grid["v_controls"][row][col] = constrain_control(
+        new_apex, new_t, changed = _step_control_local(
             grid["vertices"][row][col],
             grid["vertices"][row + 1][col],
-            [cx + dx, cy + dy],
+            grid["v_controls"][row][col],
+            grid["v_control_t"][row][col],
+            dx,
+            dy,
         )
+        grid["v_controls"][row][col] = new_apex
+        grid["v_control_t"][row][col] = new_t
+        return changed
+
+    return False
 
 
 def get_grid_point(grid: GridDict, ref: PointRef) -> list[float] | None:
-    """Retourne les coordonnées [x, y] du point référencé, ou None s'il n'existe plus."""
+    """Retourne les coordonnées écran [x, y] du point référencé, ou None s'il n'existe plus."""
     kind, row, col = ref
     rows, cols = grid["rows"], grid["cols"]
     if kind == "vertex" and 0 <= row < rows and 0 <= col < cols:
         return grid["vertices"][row][col]
     if kind == "h_control" and 0 <= row < rows and 0 <= col < cols:
-        return grid["h_controls"][row][col]
+        return get_h_control_pos(grid, row, col)
     if kind == "v_control" and 0 <= row < rows - 1 and 0 <= col < cols:
-        return grid["v_controls"][row][col]
+        return get_v_control_pos(grid, row, col)
     return None
 
 
@@ -631,7 +908,7 @@ def find_grid_point_hit(
         hits: list[tuple[float, str, int, int]] = []
         for r in range(rows):
             for c in range(cols):
-                hx, hy = grid["h_controls"][r][c]
+                hx, hy = get_h_control_pos(grid, r, c)
                 d2 = (hx - mx) ** 2 + (hy - my) ** 2
                 if d2 <= max_dist_sq:
                     hits.append((d2, "h_control", r, c))
@@ -642,7 +919,7 @@ def find_grid_point_hit(
                         hits.append((d2v, "vertex", r, c))
         for r in range(rows - 1):
             for c in range(cols):
-                vx, vy = grid["v_controls"][r][c]
+                vx, vy = get_v_control_pos(grid, r, c)
                 d2 = (vx - mx) ** 2 + (vy - my) ** 2
                 if d2 <= max_dist_sq:
                     hits.append((d2, "v_control", r, c))
@@ -666,13 +943,13 @@ def find_grid_point_hit(
     ctrl_hits: list[tuple[float, str, int, int]] = []
     for r in range(rows):
         for c in range(cols):
-            hx, hy = grid["h_controls"][r][c]
+            hx, hy = get_h_control_pos(grid, r, c)
             d2 = (hx - mx) ** 2 + (hy - my) ** 2
             if d2 <= max_dist_sq:
                 ctrl_hits.append((d2, "h_control", r, c))
     for r in range(rows - 1):
         for c in range(cols):
-            vx, vy = grid["v_controls"][r][c]
+            vx, vy = get_v_control_pos(grid, r, c)
             d2 = (vx - mx) ** 2 + (vy - my) ** 2
             if d2 <= max_dist_sq:
                 ctrl_hits.append((d2, "v_control", r, c))
